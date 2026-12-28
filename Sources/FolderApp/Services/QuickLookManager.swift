@@ -3,6 +3,8 @@ import AppKit
 import Combine
 @preconcurrency import Quartz
 @preconcurrency import QuickLookThumbnailing
+import ImageIO
+import UniformTypeIdentifiers
 
 private struct SendableTransitionImage: @unchecked Sendable {
     let image: NSImage
@@ -55,10 +57,14 @@ private struct PreparedQuickLookSession {
 class QuickLookManager: NSObject, ObservableObject, QLPreviewPanelDataSource, QLPreviewPanelDelegate {
     static let shared = QuickLookManager()
     private static let folderEntryPreviewRequest = Notification.Name("com.intellilab.folder.quicklook.preview-entry")
-    private static let finderPreviewContentSize = NSSize(width: 1_040, height: 780)
-    private static let standardPreviewFallbackSize = NSSize(width: 900, height: 650)
-    private static let standardPreviewWidthKey = "quickLook.standardPreviewWidth"
-    private static let standardPreviewHeightKey = "quickLook.standardPreviewHeight"
+    /// Every preview that is not an image uses this one size: folders, ZIP
+    /// files, documents. Images open at their own size instead.
+    nonisolated static let uniformPreviewContentSize = NSSize(width: 1_040, height: 780)
+    nonisolated static let smallestImagePreviewContentSize = NSSize(width: 320, height: 240)
+    /// Room the Quick Look panel takes around an image: its toolbar on top
+    /// and a thin margin. Without it an image that exactly fits the panel gets
+    /// cut off and scrolls. Measured from the panel macOS 15 sizes itself.
+    nonisolated static let imagePreviewChrome = NSSize(width: 10, height: 43)
 
     private var previewItems: [ManagedQuickLookItem] = []
     /// The browser observes this value so its visible selection always follows
@@ -83,25 +89,12 @@ class QuickLookManager: NSObject, ObservableObject, QLPreviewPanelDataSource, QL
     /// file's metadata deliberately remains unchanged.
     private var refreshedPreviewURLs: [URL: URL] = [:]
     private var previewRefreshGenerations: [URL: UUID] = [:]
-    private var standardPreviewContentSize: NSSize
     private var folderPreviewSessionID: String?
     private var previewPanelWasMovedByUser = false
     private var isApplyingPreviewPanelGeometry = false
     private var automaticallyPositionedPreviewFrame: NSRect?
-    private var pendingProgrammaticPreviewContentSizes: [NSSize] = []
 
     private override init() {
-        let defaults = ConfigStore.shared
-        let storedWidth = defaults.double(forKey: Self.standardPreviewWidthKey)
-        let storedHeight = defaults.double(forKey: Self.standardPreviewHeightKey)
-        let storedSize = NSSize(width: storedWidth, height: storedHeight)
-        if storedWidth >= 480,
-           storedHeight >= 360,
-           !Self.contentSizesMatch(storedSize, Self.finderPreviewContentSize) {
-            standardPreviewContentSize = storedSize
-        } else {
-            standardPreviewContentSize = Self.standardPreviewFallbackSize
-        }
         super.init()
         DistributedNotificationCenter.default().addObserver(
             self,
@@ -134,15 +127,10 @@ class QuickLookManager: NSObject, ObservableObject, QLPreviewPanelDataSource, QL
                 lastScrollNavigationTime = 0
                 previewPanelWasMovedByUser = false
                 automaticallyPositionedPreviewFrame = nil
-                pendingProgrammaticPreviewContentSizes = []
 
                 // Match Finder's public Quick Look path: hand macOS the real
                 // file URLs and show its panel in the same event turn. Preview
                 // rendering remains entirely in the system Quick Look process.
-                // Do not force a size for normal files: macOS then retains its
-                // native Quick Look geometry instead of Folder overriding it.
-                // Folder previews are our deliberate exception because their
-                // list needs a consistently readable viewport.
                 panel.dataSource = self
                 panel.delegate = self
                 updatePreviewContentSize(in: panel, for: previewItems[requestedIndex])
@@ -599,33 +587,18 @@ class QuickLookManager: NSObject, ObservableObject, QLPreviewPanelDataSource, QL
         hydrateFolderPreviewIfNeeded(at: index, in: panel)
     }
 
-    /// Folder previews need a spacious, consistent list viewport. Regular
-    /// Quick Look files keep the user's normal Preview geometry. Apply this
-    /// whenever the current item changes—not only when the panel first opens.
+    /// Folders, ZIP files and documents all open at one size, so the panel
+    /// does not jump between them. An image opens as large as the image
+    /// itself, shrunk only when it does not fit on the screen. Applied
+    /// whenever the current item changes, not only when the panel opens.
     /// Finder keeps an untouched Quick Look panel visually centered as its
     /// content changes; once the user drags it, preserve that chosen position.
     private func updatePreviewContentSize(in panel: QLPreviewPanel, for item: ManagedQuickLookItem) {
-        let targetSize: NSSize
-        if item.isFolder {
-            targetSize = Self.finderPreviewContentSize
-        } else if item.sourceURL.pathExtension.lowercased() == "svg",
-                  let previewURL = item.previewItemURL,
-                  previewURL.pathExtension.lowercased() == "png",
-                  let image = NSImage(contentsOf: previewURL) {
-            targetSize = image.size
-        } else {
-            targetSize = standardPreviewContentSize
-        }
+        let imageSize = item.isFolder ? nil : Self.imagePixelSize(at: item.previewItemURL ?? item.sourceURL)
+        let screenSize = (panel.screen ?? NSScreen.main)?.visibleFrame.size
+            ?? Self.uniformPreviewContentSize
+        let targetSize = Self.previewContentSize(imageSize: imageSize, availableSize: screenSize)
         isApplyingPreviewPanelGeometry = true
-        pendingProgrammaticPreviewContentSizes.append(targetSize)
-        // Resizes are delivered asynchronously by QLPreviewPanel. Retain a
-        // short history so a delayed folder resize cannot be mistaken for a
-        // manual resize of the file selected immediately afterwards.
-        if pendingProgrammaticPreviewContentSizes.count > 4 {
-            pendingProgrammaticPreviewContentSizes.removeFirst(
-                pendingProgrammaticPreviewContentSizes.count - 4
-            )
-        }
         panel.setContentSize(targetSize)
         if !previewPanelWasMovedByUser {
             panel.center()
@@ -634,6 +607,51 @@ class QuickLookManager: NSObject, ObservableObject, QLPreviewPanelDataSource, QL
         DispatchQueue.main.async { [weak self] in
             self?.isApplyingPreviewPanelGeometry = false
         }
+    }
+
+    /// The size of an image in pixels, upright. Quick Look shows an image one
+    /// pixel per point and ignores a Retina resolution note, and it sizes its
+    /// own panel the same way when it opens on an image. Using pixels keeps
+    /// opening and paging through images at the same size.
+    /// Returns nil for anything that is not a readable image.
+    nonisolated static func imagePixelSize(at url: URL) -> NSSize? {
+        guard let type = UTType(filenameExtension: url.pathExtension),
+              type.conforms(to: .image),
+              let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let pixelWidth = (properties[kCGImagePropertyPixelWidth] as? NSNumber)?.doubleValue,
+              let pixelHeight = (properties[kCGImagePropertyPixelHeight] as? NSNumber)?.doubleValue,
+              pixelWidth > 0, pixelHeight > 0 else { return nil }
+        var width = pixelWidth
+        var height = pixelHeight
+        // EXIF orientations 5 to 8 turn the picture by 90 degrees.
+        if let orientation = (properties[kCGImagePropertyOrientation] as? NSNumber)?.intValue,
+           (5...8).contains(orientation) {
+            swap(&width, &height)
+        }
+        return NSSize(width: width, height: height)
+    }
+
+    /// Images keep their own size and proportions, shrunk so the panel takes
+    /// 90% of the screen at most and never smaller than a readable minimum.
+    /// Everything else gets the one shared preview size.
+    nonisolated static func previewContentSize(imageSize: NSSize?, availableSize: NSSize) -> NSSize {
+        guard let imageSize, imageSize.width > 0, imageSize.height > 0 else {
+            return uniformPreviewContentSize
+        }
+        let maxWidth = availableSize.width * 0.9 - imagePreviewChrome.width
+        let maxHeight = availableSize.height * 0.9 - imagePreviewChrome.height
+        let scale = min(1, maxWidth / imageSize.width, maxHeight / imageSize.height)
+        return NSSize(
+            width: max(
+                smallestImagePreviewContentSize.width,
+                (imageSize.width * scale).rounded() + imagePreviewChrome.width
+            ),
+            height: max(
+                smallestImagePreviewContentSize.height,
+                (imageSize.height * scale).rounded() + imagePreviewChrome.height
+            )
+        )
     }
 
     nonisolated static func navigationDirection(forKeyCode keyCode: UInt16) -> Int? {
@@ -771,7 +789,6 @@ class QuickLookManager: NSObject, ObservableObject, QLPreviewPanelDataSource, QL
             folderPreviewSessionID = nil
             previewPanelWasMovedByUser = false
             automaticallyPositionedPreviewFrame = nil
-            pendingProgrammaticPreviewContentSizes = []
             removeGeneratedPreviews()
         }
     }
@@ -813,32 +830,7 @@ class QuickLookManager: NSObject, ObservableObject, QLPreviewPanelDataSource, QL
         return transition?.image
     }
 
-    // MARK: - Separate preview geometries
-
-    nonisolated func windowDidResize(_ notification: Notification) {
-        guard let panel = notification.object as? QLPreviewPanel else { return }
-        let mainThreadPanel = MainThreadPreviewPanel(panel: panel)
-        MainActor.assumeIsolated {
-            let size = mainThreadPanel.panel.contentRect(forFrameRect: mainThreadPanel.panel.frame).size
-            if let index = pendingProgrammaticPreviewContentSizes.firstIndex(where: {
-                Self.contentSizesMatch($0, size)
-            }) {
-                pendingProgrammaticPreviewContentSizes.remove(at: index)
-                return
-            }
-            guard previewItems.indices.contains(currentIndex),
-                  !previewItems[currentIndex].isFolder else { return }
-
-            guard size.width >= 480, size.height >= 360 else { return }
-            standardPreviewContentSize = size
-            ConfigStore.shared.set(size.width, forKey: Self.standardPreviewWidthKey)
-            ConfigStore.shared.set(size.height, forKey: Self.standardPreviewHeightKey)
-        }
-    }
-
-    nonisolated private static func contentSizesMatch(_ lhs: NSSize, _ rhs: NSSize) -> Bool {
-        abs(lhs.width - rhs.width) < 1 && abs(lhs.height - rhs.height) < 1
-    }
+    // MARK: - Panel position
 
     nonisolated func windowDidMove(_ notification: Notification) {
         guard let panel = notification.object as? QLPreviewPanel else { return }

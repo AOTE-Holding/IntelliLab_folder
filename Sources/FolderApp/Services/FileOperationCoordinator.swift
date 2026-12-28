@@ -77,7 +77,8 @@ final class FileOperationCoordinator: ObservableObject {
     struct TransferProgressSample: Identifiable {
         let id = UUID()
         let timestamp: Date
-        let itemsPerSecond: Double
+        /// Bytes per second when the operation measures bytes, else items.
+        let unitsPerSecond: Double
     }
 
     struct PendingConflict: Identifiable {
@@ -116,9 +117,13 @@ final class FileOperationCoordinator: ObservableObject {
     private var progressPresentationTask: Task<Void, Never>?
     private let progressPresentationDelay: UInt64 = 600_000_000
     private var lastProgressSampleAt: Date?
-    private var lastProgressSampleCompleted = 0
+    private var lastProgressSampleUnits: Double = 0
     private let transferGraphWindow: TimeInterval = 10
     private let minimumSampleInterval: TimeInterval = 0.12
+    private let progressPublishInterval: TimeInterval = 0.1
+    private var lastProgressPublishedAt: Date?
+    private var pendingProgress: FileOperationProgress?
+    private var pendingProgressTask: Task<Void, Never>?
 
     init(
         service: FileOperationService = .shared,
@@ -308,10 +313,30 @@ final class FileOperationCoordinator: ObservableObject {
 
     func compress(_ sources: [URL]) {
         guard FileOperationPolicy.isEnabled else { return }
-        start {
+        start(kind: .compress) {
             let accessTokens = sources.compactMap { PermissionCenter.shared.beginAccess(to: $0) }
             defer { accessTokens.forEach { $0.stop() } }
             self.finish(await self.service.compress(sources, progress: self.progressHandler))
+        }
+    }
+
+    func extract(_ archives: [URL]) {
+        guard FileOperationPolicy.isEnabled else { return }
+        start(kind: .extract) {
+            let accessTokens = archives.compactMap { PermissionCenter.shared.beginAccess(to: $0) }
+            defer { accessTokens.forEach { $0.stop() } }
+            self.finish(await self.service.extract(archives, progress: self.progressHandler))
+        }
+    }
+
+    func createImageFile(in parent: URL, named name: String, data: Data, completion: ((URL?) -> Void)? = nil) {
+        guard FileOperationPolicy.isEnabled else { return }
+        start {
+            let access = PermissionCenter.shared.beginAccess(to: parent)
+            defer { access?.stop() }
+            let report = await self.service.createImageFile(in: parent, named: name, data: data)
+            completion?(report.succeeded.first?.destination)
+            self.finish(report)
         }
     }
 
@@ -387,26 +412,68 @@ final class FileOperationCoordinator: ObservableObject {
         }
     }
 
+    /// Publishes progress at most ten times per second.
+    ///
+    /// Every published value redraws the browser. The service reports once per
+    /// file and waits for this call, so a folder with 20'000 small files made
+    /// compressing roughly five times slower than the archive work itself
+    /// (measured: 128 s instead of 23 s for 1.1 GB). The newest skipped value is
+    /// still shown after the interval, so a long single file never leaves an
+    /// outdated item name on screen.
     private func setProgress(_ value: FileOperationProgress) {
-        progress = value
         let now = Date()
+        let isFinal = value.completed >= value.total
+        if !isFinal,
+           let lastPublished = lastProgressPublishedAt,
+           now.timeIntervalSince(lastPublished) < progressPublishInterval {
+            pendingProgress = value
+            schedulePendingProgress(after: progressPublishInterval - now.timeIntervalSince(lastPublished))
+            return
+        }
+        publishProgress(value, at: now)
+    }
+
+    private func schedulePendingProgress(after delay: TimeInterval) {
+        guard pendingProgressTask == nil else { return }
+        pendingProgressTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(max(delay, 0) * 1_000_000_000))
+            guard let self, !Task.isCancelled else { return }
+            self.pendingProgressTask = nil
+            guard self.isProcessing, let pending = self.pendingProgress else { return }
+            self.publishProgress(pending, at: Date())
+        }
+    }
+
+    private func resetProgressThrottle() {
+        lastProgressPublishedAt = nil
+        pendingProgress = nil
+        pendingProgressTask?.cancel()
+        pendingProgressTask = nil
+    }
+
+    private func publishProgress(_ value: FileOperationProgress, at now: Date) {
+        pendingProgress = nil
+        pendingProgressTask?.cancel()
+        pendingProgressTask = nil
+        lastProgressPublishedAt = now
+        progress = value
         guard let lastSampleAt = lastProgressSampleAt else {
             lastProgressSampleAt = now
-            lastProgressSampleCompleted = value.completed
+            lastProgressSampleUnits = value.completedUnits
             return
         }
 
         let elapsed = now.timeIntervalSince(lastSampleAt)
-        let completedSinceLastSample = value.completed - lastProgressSampleCompleted
+        let completedSinceLastSample = value.completedUnits - lastProgressSampleUnits
         guard elapsed >= minimumSampleInterval, completedSinceLastSample > 0 else { return }
         transferProgressSamples.append(
             TransferProgressSample(
                 timestamp: now,
-                itemsPerSecond: Double(completedSinceLastSample) / elapsed
+                unitsPerSecond: completedSinceLastSample / elapsed
             )
         )
         lastProgressSampleAt = now
-        lastProgressSampleCompleted = value.completed
+        lastProgressSampleUnits = value.completedUnits
         transferProgressSamples.removeAll { now.timeIntervalSince($0.timestamp) > transferGraphWindow }
     }
 
@@ -422,7 +489,8 @@ final class FileOperationCoordinator: ObservableObject {
         operationStartedAt = Date()
         progressPresentationOffset = .zero
         lastProgressSampleAt = nil
-        lastProgressSampleCompleted = 0
+        lastProgressSampleUnits = 0
+        resetProgressThrottle()
         progressPresentationTask?.cancel()
         progressPresentationTask = Task { [weak self] in
             do {
@@ -445,7 +513,8 @@ final class FileOperationCoordinator: ObservableObject {
             self.activeOperationKind = nil
             self.progressPresentationOffset = .zero
             self.lastProgressSampleAt = nil
-            self.lastProgressSampleCompleted = 0
+            self.lastProgressSampleUnits = 0
+            self.resetProgressThrottle()
             self.operationTask = nil
             self.progressPresentationTask?.cancel()
             self.progressPresentationTask = nil

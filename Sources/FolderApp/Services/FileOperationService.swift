@@ -13,6 +13,7 @@ enum FileOperationKind: String, Codable, Sendable, Equatable {
     case rename
     case duplicate
     case compress
+    case extract
     case rotate
 }
 
@@ -44,8 +45,20 @@ struct FileOperationProgress: Sendable {
     let completed: Int
     let total: Int
     let currentItem: URL?
+    /// Set by operations that know how much data they handle, such as
+    /// compression. One 7 GB video then counts for what it is, instead of
+    /// as one item among thousands of small files.
+    var completedBytes: Int64 = 0
+    var totalBytes: Int64 = 0
+
+    var measuresBytes: Bool { totalBytes > 0 }
+
+    /// Progress in the unit the operation measures: bytes when known,
+    /// otherwise items.
+    var completedUnits: Double { measuresBytes ? Double(completedBytes) : Double(completed) }
 
     var fractionCompleted: Double {
+        if measuresBytes { return min(1, Double(completedBytes) / Double(totalBytes)) }
         guard total > 0 else { return 1 }
         return Double(completed) / Double(total)
     }
@@ -91,6 +104,8 @@ private struct PreparedTransfer: Sendable {
 private struct ArchiveEntry: Sendable {
     let fileURL: URL
     let path: String
+    /// Size of a regular file; folders and links count as zero.
+    let byteCount: Int64
 }
 
 enum FileOperationError: LocalizedError, Sendable {
@@ -103,6 +118,8 @@ enum FileOperationError: LocalizedError, Sendable {
     case unableToValidateOutput
     case unableToPreserveImageMetadata
     case compressionFailed(String)
+    case unsupportedArchive(String)
+    case extractionFailed(String)
 
     var errorDescription: String? {
         switch self {
@@ -116,6 +133,9 @@ enum FileOperationError: LocalizedError, Sendable {
         case .unableToValidateOutput: return "The temporary output failed validation; the original was not changed."
         case .unableToPreserveImageMetadata: return "The image metadata could not be preserved exactly; no rotated copy was created."
         case .compressionFailed(let reason): return "The archive could not be created: \(reason)"
+        case .unsupportedArchive(let ext):
+            return "Only ZIP archives can be unzipped; .\(ext) is not supported."
+        case .extractionFailed(let reason): return "The archive could not be unzipped: \(reason)"
         }
     }
 }
@@ -384,25 +404,54 @@ actor FileOperationService {
             let entries = try archiveEntries(for: sources)
             try Task.checkCancellation()
             let archive = try Archive(url: temporaryURL, accessMode: .create)
+            let totalBytes = Self.totalBytes(of: entries)
+            var doneBytes: Int64 = 0
             for (index, entry) in entries.enumerated() {
                 try Task.checkCancellation()
-                await progress?(FileOperationProgress(completed: index, total: entries.count, currentItem: entry.fileURL))
+                let report = FileOperationProgress(
+                    completed: index,
+                    total: entries.count,
+                    currentItem: entry.fileURL,
+                    completedBytes: doneBytes,
+                    totalBytes: totalBytes
+                )
+                await progress?(report)
                 let entryProgress = Progress(totalUnitCount: 1)
-                try await withTaskCancellationHandler {
-                    try archive.addEntry(
-                        with: entry.path,
-                        fileURL: entry.fileURL,
-                        compressionMethod: .deflate,
-                        progress: entryProgress
-                    )
-                } onCancel: {
-                    entryProgress.cancel()
+                // A large video takes minutes on its own. Report how far into
+                // the file the archive is, so the bar and time estimate move.
+                let reporter = entry.byteCount >= Self.byteProgressThreshold
+                    ? Self.reportBytes(of: entryProgress, after: report, progress: progress)
+                    : nil
+                do {
+                    try await withTaskCancellationHandler {
+                        try archive.addEntry(
+                            with: entry.path,
+                            fileURL: entry.fileURL,
+                            compressionMethod: .deflate,
+                            progress: entryProgress
+                        )
+                    } onCancel: {
+                        entryProgress.cancel()
+                    }
+                } catch {
+                    reporter?.cancel()
+                    await reporter?.value
+                    throw error
                 }
+                reporter?.cancel()
+                await reporter?.value
+                doneBytes += entry.byteCount
             }
             try Self.validateArchive(at: temporaryURL, expectedPaths: Set(entries.map(\.path)))
             try Task.checkCancellation()
             try fileManager.moveItem(at: temporaryURL, to: destination)
-            await progress?(FileOperationProgress(completed: entries.count, total: entries.count, currentItem: nil))
+            await progress?(FileOperationProgress(
+                completed: entries.count,
+                total: entries.count,
+                currentItem: nil,
+                completedBytes: totalBytes,
+                totalBytes: totalBytes
+            ))
             return FileOperationReport(kind: .compress, results: sources.map {
                 result(source: $0, destination: destination, outcome: .succeeded)
             })
@@ -413,6 +462,98 @@ actor FileOperationService {
                 result(source: $0, destination: destination, outcome: cancelled ? .cancelled : .failed, message: cancelled ? "Operation cancelled." : error.localizedDescription)
             })
         }
+    }
+
+    /// Saves image data from the clipboard as a new file in `parent`. An
+    /// existing file is never replaced: a taken name gets a counter, like
+    /// every other new item Folder creates.
+    func createImageFile(in parent: URL, named requestedName: String, data: Data) async -> FileOperationReport {
+        let destination = uniqueURL(for: parent.appendingPathComponent(requestedName, isDirectory: false))
+        do {
+            try data.write(to: destination, options: .withoutOverwriting)
+            return FileOperationReport(kind: .createFile, results: [
+                result(source: parent, destination: destination, outcome: .succeeded)
+            ])
+        } catch {
+            return FileOperationReport(kind: .createFile, results: [
+                result(source: parent, destination: destination, outcome: .failed, message: error.localizedDescription)
+            ])
+        }
+    }
+
+    nonisolated static let extractableExtensions: Set<String> = ["zip"]
+
+    /// Unzips each archive next to itself, the way Finder does: an archive
+    /// with a single top-level item puts that item beside the archive, an
+    /// archive with several items gets a folder named after it. A taken name
+    /// gets a counter; nothing existing is replaced.
+    ///
+    /// Each archive is unpacked into a hidden folder first and only moved into
+    /// place when it is complete, so a failed or cancelled run leaves nothing
+    /// half-unpacked behind. The unpacking itself is done by `ditto`, the same
+    /// system tool Finder uses: it restores macOS metadata stored in
+    /// `__MACOSX` and refuses entries that would land outside the target.
+    func extract(
+        _ archives: [URL],
+        progress: ProgressHandler? = nil
+    ) async -> FileOperationReport {
+        var results: [FileOperationItemResult] = []
+        await progress?(FileOperationProgress(completed: 0, total: archives.count, currentItem: archives.first))
+
+        for (index, archive) in archives.enumerated() {
+            if Task.isCancelled {
+                results.append(contentsOf: archives[index...].map {
+                    result(source: $0, outcome: .cancelled, message: "Operation cancelled.")
+                })
+                break
+            }
+            do {
+                let destination = try await extractArchive(archive)
+                results.append(result(source: archive, destination: destination, outcome: .succeeded))
+            } catch {
+                let cancelled = error is CancellationError || Task.isCancelled
+                results.append(result(
+                    source: archive,
+                    outcome: cancelled ? .cancelled : .failed,
+                    message: cancelled ? "Operation cancelled." : error.localizedDescription
+                ))
+            }
+            await progress?(FileOperationProgress(
+                completed: results.count,
+                total: archives.count,
+                currentItem: archives.indices.contains(index + 1) ? archives[index + 1] : nil
+            ))
+        }
+        return FileOperationReport(kind: .extract, results: results)
+    }
+
+    private func extractArchive(_ archive: URL) async throws -> URL {
+        let ext = archive.pathExtension.lowercased()
+        guard Self.extractableExtensions.contains(ext) else {
+            throw FileOperationError.unsupportedArchive(ext.isEmpty ? "unknown" : ext)
+        }
+
+        let directory = archive.deletingLastPathComponent()
+        let staging = directory.appendingPathComponent(".folder-extract-\(UUID().uuidString)", isDirectory: true)
+        try fileManager.createDirectory(at: staging, withIntermediateDirectories: false)
+        // After a successful move the staging folder no longer exists and
+        // this removal does nothing.
+        defer { try? fileManager.removeItem(at: staging) }
+
+        try await DittoProcess.run(["-x", "-k", "--sequesterRsrc", archive.path, staging.path])
+        try Task.checkCancellation()
+
+        let topLevel = try fileManager.contentsOfDirectory(at: staging, includingPropertiesForKeys: nil)
+        if topLevel.count == 1, let onlyItem = topLevel.first {
+            let destination = uniqueURL(for: directory.appendingPathComponent(onlyItem.lastPathComponent))
+            try fileManager.moveItem(at: onlyItem, to: destination)
+            return destination
+        }
+
+        let folderName = archive.deletingPathExtension().lastPathComponent
+        let destination = uniqueURL(for: directory.appendingPathComponent(folderName, isDirectory: true))
+        try fileManager.moveItem(at: staging, to: destination)
+        return destination
     }
 
     /// Rotate each eligible image independently. A failed image leaves the
@@ -645,6 +786,39 @@ actor FileOperationService {
         }
     }
 
+    /// Files from this size on report progress while they are being added.
+    nonisolated static let byteProgressThreshold: Int64 = 8 * 1_024 * 1_024
+
+    nonisolated private static func totalBytes(of entries: [ArchiveEntry]) -> Int64 {
+        entries.reduce(Int64(0)) { $0 + $1.byteCount }
+    }
+
+    /// Reports the bytes of one file already in the archive, four times a
+    /// second, until cancelled. The caller cancels and awaits it before the
+    /// next file, so reports never arrive out of order.
+    nonisolated private static func reportBytes(
+        of entryProgress: Progress,
+        after report: FileOperationProgress,
+        progress: ProgressHandler?
+    ) -> Task<Void, Never>? {
+        guard let progress else { return nil }
+        let box = SendableProgress(progress: entryProgress)
+        return Task.detached {
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(250))
+                guard !Task.isCancelled else { return }
+                let fileBytes = box.progress.totalUnitCount > 1 ? box.progress.completedUnitCount : 0
+                await progress(FileOperationProgress(
+                    completed: report.completed,
+                    total: report.total,
+                    currentItem: report.currentItem,
+                    completedBytes: min(report.totalBytes, report.completedBytes + fileBytes),
+                    totalBytes: report.totalBytes
+                ))
+            }
+        }
+    }
+
     private func archiveEntries(for sources: [URL]) throws -> [ArchiveEntry] {
         var entries: [ArchiveEntry] = []
         var usedRootNames: Set<String> = []
@@ -663,13 +837,14 @@ actor FileOperationService {
         to entries: inout [ArchiveEntry]
     ) throws {
         try Task.checkCancellation()
-        let values = try fileURL.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
-        entries.append(ArchiveEntry(fileURL: fileURL, path: path))
+        let values = try fileURL.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey, .isRegularFileKey, .fileSizeKey])
+        let byteCount = values.isRegularFile == true ? Int64(values.fileSize ?? 0) : 0
+        entries.append(ArchiveEntry(fileURL: fileURL, path: path, byteCount: byteCount))
 
         guard values.isDirectory == true, values.isSymbolicLink != true else { return }
         let children = try fileManager.contentsOfDirectory(
             at: fileURL,
-            includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
+            includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey, .isRegularFileKey, .fileSizeKey],
             options: []
         ).sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
         for child in children {
@@ -726,6 +901,56 @@ actor FileOperationService {
             message: message,
             replacedItemInTrash: replacedItemInTrash
         )
+    }
+}
+
+/// Runs `/usr/bin/ditto` and reports its error output when it fails.
+/// Cancelling the calling task stops the running process.
+enum DittoProcess {
+    /// `Process` is not `Sendable`; the cancellation handler only needs to
+    /// stop it, which `Process` allows from any thread.
+    private final class Handle: @unchecked Sendable {
+        let process = Process()
+    }
+
+    static func run(_ arguments: [String]) async throws {
+        let handle = Handle()
+        let process = handle.process
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+        process.arguments = arguments
+        process.standardOutput = FileHandle.nullDevice
+        // A file instead of a pipe: a full pipe would block ditto while
+        // Folder waits for it to finish.
+        let errorLog = FileManager.default.temporaryDirectory
+            .appendingPathComponent("folder-ditto-\(UUID().uuidString).log")
+        FileManager.default.createFile(atPath: errorLog.path, contents: nil)
+        defer { try? FileManager.default.removeItem(at: errorLog) }
+        let errorHandle = try FileHandle(forWritingTo: errorLog)
+        defer { try? errorHandle.close() }
+        process.standardError = errorHandle
+
+        let status: Int32 = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                process.terminationHandler = { finished in
+                    continuation.resume(returning: finished.terminationStatus)
+                }
+                do {
+                    try process.run()
+                } catch {
+                    process.terminationHandler = nil
+                    continuation.resume(throwing: error)
+                }
+            }
+        } onCancel: {
+            if handle.process.isRunning { handle.process.terminate() }
+        }
+
+        try Task.checkCancellation()
+        guard status == 0 else {
+            let message = (try? String(contentsOf: errorLog, encoding: .utf8))?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            throw FileOperationError.extractionFailed(message.isEmpty ? "ditto exited with status \(status)." : message)
+        }
     }
 }
 
@@ -854,4 +1079,9 @@ enum SafeImageRotator {
         return result
     }
 
+}
+
+/// `Progress` is thread-safe; the box only lets it cross into the reporter.
+private struct SendableProgress: @unchecked Sendable {
+    let progress: Progress
 }

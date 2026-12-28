@@ -53,6 +53,7 @@ class FileExplorerViewModel: ObservableObject {
     private let fileSystemService = FileSystemService.shared
     private let settingsManager = SettingsManager.shared
     private let fileWatcher = FileSystemWatcher()
+    private let sortPreferences: FolderSortPreferences
     private var loadGeneration = 0
 
     // Combine subscriptions
@@ -60,7 +61,8 @@ class FileExplorerViewModel: ObservableObject {
 
     // MARK: - Initialization
 
-    init(initialPath: URL? = nil) {
+    init(initialPath: URL? = nil, sortPreferences: FolderSortPreferences = FolderSortPreferences()) {
+        self.sortPreferences = sortPreferences
         let startingPath: URL
 
         // Start at home directory or last opened folder
@@ -79,6 +81,7 @@ class FileExplorerViewModel: ObservableObject {
         self.navigationHistory = NavigationHistory(initialURL: startingPath)
         self.viewMode.mode = settingsManager.settings.defaultViewMode == .iconGrid ? .iconGrid : .list
         self.viewMode.iconSize = settingsManager.settings.iconSize
+        applySortChoice(for: startingPath)
         updateNavigationState()
 
         // Subscribe to file system changes
@@ -411,6 +414,7 @@ class FileExplorerViewModel: ObservableObject {
         selectedItems.removeAll()
         selectedItemID = nil
         lastSelectedItem = nil
+        applySortChoice(for: url)
         currentPath = url
     }
 
@@ -519,11 +523,28 @@ class FileExplorerViewModel: ObservableObject {
     func setSortOption(_ sortBy: ViewMode.SortOption) {
         viewMode.sortBy = sortBy
         items = sortItems(items)
+        rememberSortChoice()
     }
 
     func toggleSortOrder() {
         viewMode.sortOrder = viewMode.sortOrder == .ascending ? .descending : .ascending
         items = sortItems(items)
+        rememberSortChoice()
+    }
+
+    /// Every folder keeps its own sort choice. A folder the user never sorted
+    /// opens with the default order.
+    private func applySortChoice(for folder: URL) {
+        let choice = sortPreferences.choice(for: folder)
+        viewMode.sortBy = choice.sortBy
+        viewMode.sortOrder = choice.sortOrder
+    }
+
+    private func rememberSortChoice() {
+        sortPreferences.remember(
+            FolderSortPreferences.Choice(sortBy: viewMode.sortBy, sortOrder: viewMode.sortOrder),
+            for: currentPath
+        )
     }
 
     // MARK: - Sorting
@@ -678,6 +699,26 @@ class FileExplorerViewModel: ObservableObject {
             guard let self, let newURL,
                   self.currentPath.standardizedFileURL == parent else { return }
             self.pendingRevealSelection = (parent, newURL.standardizedFileURL)
+            Task { await self.loadContents() }
+        }
+    }
+
+    /// Pastes copied files, or saves a copied image as a new file and opens
+    /// its name for editing so it can be named right away.
+    func paste(clipboard: ClipboardManager? = nil, operations: FileOperationCoordinator? = nil) {
+        let clipboard = clipboard ?? .shared
+        let operations = operations ?? .shared
+        guard FileOperationPolicy.isEnabled, FileDropValidation.canWrite(to: currentPath) else { return }
+        if clipboard.hasFiles() {
+            operations.paste(to: currentPath)
+            return
+        }
+        guard let png = clipboard.imagePNGData() else { return }
+        let parent = currentPath.standardizedFileURL
+        operations.createImageFile(in: currentPath, named: "Pasted Image.png", data: png) { [weak self] newURL in
+            guard let self, let newURL,
+                  self.currentPath.standardizedFileURL == parent else { return }
+            self.pendingRenameURL = newURL.standardizedFileURL
             Task { await self.loadContents() }
         }
     }

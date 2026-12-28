@@ -68,11 +68,35 @@ final class ClipboardManager: ObservableObject {
         return await executePaste(urls: urls, to: destination, action: action, resolution: conflictResolution, progress: progress)
     }
 
+    /// Files or an image can be pasted into a folder.
     func hasClipboardContent() -> Bool {
-        guard let urls = pasteboard.readObjects(forClasses: [NSURL.self], options: nil) as? [URL] else {
-            return false
+        hasFiles() || hasImage()
+    }
+
+    func hasFiles() -> Bool {
+        !fileURLs().isEmpty
+    }
+
+    /// An image without files, for example a screenshot copied with
+    /// Cmd-Ctrl-Shift-4 or an image copied in a browser. Copied files win:
+    /// Finder also puts their icons on the clipboard.
+    func hasImage() -> Bool {
+        !hasFiles() && pasteboard.canReadObject(forClasses: [NSImage.self], options: nil)
+    }
+
+    /// The clipboard image as PNG. PNG data is taken unchanged; any other
+    /// image format is converted once.
+    func imagePNGData() -> Data? {
+        guard hasImage() else { return nil }
+        if let png = pasteboard.data(forType: .png) {
+            return png
         }
-        return !urls.isEmpty
+        guard let image = NSImage(pasteboard: pasteboard),
+              let tiff = image.tiffRepresentation,
+              let bitmap = NSBitmapImageRep(data: tiff) else {
+            return nil
+        }
+        return bitmap.representation(using: .png, properties: [:])
     }
 
     func clearClipboard() {
@@ -92,11 +116,20 @@ final class ClipboardManager: ObservableObject {
     }
 
     private func pasteboardURLs() throws -> [URL] {
-        guard let urls = pasteboard.readObjects(forClasses: [NSURL.self], options: nil) as? [URL],
-              !urls.isEmpty else {
+        let urls = fileURLs()
+        guard !urls.isEmpty else {
             throw ClipboardError.nothingToPaste
         }
         return urls.map(\.standardizedFileURL)
+    }
+
+    /// Only file links. A copied web address or the source link of a copied
+    /// web image is not a file and cannot be pasted as one.
+    private func fileURLs() -> [URL] {
+        (pasteboard.readObjects(
+            forClasses: [NSURL.self],
+            options: [.urlReadingFileURLsOnly: true]
+        ) as? [URL]) ?? []
     }
 
     private func effectiveAction(for urls: [URL]) -> ClipboardAction {

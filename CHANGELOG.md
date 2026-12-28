@@ -2,6 +2,19 @@
 
 Die Einträge für 1.1.2 bis 1.2.7 wurden nachträglich aus Git-Tags, Commits und Projektnotizen rekonstruiert. Sie fassen belegte Änderungen zusammen und sind keine vollständigen ursprünglichen Release-Notizen.
 
+## 1.2.9
+
+- Tippen in einem Ordner startet direkt die Suche.
+- Umbenennen ist auch in den Suchergebnissen möglich.
+- Ein Rechtsklick in einen leeren Ordner öffnet ein Kontextmenü.
+- ZIP-Archive lassen sich über das Kontextmenü entpacken.
+- Die Sortierung wird pro Ordner gespeichert.
+- Ein Bild aus der Zwischenablage kann als Datei eingefügt werden; danach öffnet sich das Umbenennen.
+- Die Eigenschaften zeigen die Ordnergröße und wechseln mit den Pfeiltasten zum nächsten Element.
+- Der Fortschritt beim Komprimieren richtet sich nach der Datenmenge und zeigt Titel, Restzeit und Übertragungsrate realistisch an.
+- Quick Look zeigt Dateien und Ordner in einheitlicher Größe, Bilder in ihrer Originalgröße.
+- Beim Bearbeiten des Pfads steht die Einfügemarke am Ende.
+
 ## 1.2.8
 
 - Bei einer fehlgeschlagenen oder abgebrochenen Updateinstallation erscheint eine Fehlermeldung.

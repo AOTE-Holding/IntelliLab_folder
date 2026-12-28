@@ -61,37 +61,11 @@ struct FileListView: View {
                     dropFilesIntoCurrentFolder(providers)
                 }
                 .contextMenu {
-                    Button("Create Folder") {
-                        viewModel.createNewFolder(named: "Untitled Folder", autoRename: true)
-                    }
-
-                    Button("Create New File") {
-                        viewModel.requestNewFile(in: viewModel.currentPath)
-                    }
-                    .disabled(!FileDropValidation.canWrite(to: viewModel.currentPath))
-
-                    Divider()
-
-                    Button("Open Command Line Here") {
-                        openTerminal(at: viewModel.currentPath)
-                    }
-
-                    Button("Open VS Code Here") {
-                        VSCodeLauncher.open(viewModel.currentPath)
-                    }
-
-                    Divider()
-
-                    Button("Paste") {
-                        operationCoordinator.paste(to: viewModel.currentPath)
-                    }
-                    .disabled(!clipboardManager.hasClipboardContent())
-
-                    Divider()
-
-                    Button("Properties") {
-                        FileInfoPanelController.shared.show(url: viewModel.currentPath)
-                    }
+                    FolderBackgroundContextMenu(
+                        viewModel: viewModel,
+                        clipboardManager: clipboardManager,
+                        settingsManager: settingsManager
+                    )
                 }
                 .overlay(alignment: .topLeading) {
                     SortingToolbar(viewModel: viewModel)
@@ -251,10 +225,6 @@ struct FileListView: View {
         withAnimation(.easeOut(duration: 0.12)) {
             springLoadedItemID = nil
         }
-    }
-
-    private func openTerminal(at path: URL) {
-        CommandLineLauncher.shared.open(at: path, settings: settingsManager.settings)
     }
 
     private func handleSingleClick(

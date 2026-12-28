@@ -64,37 +64,11 @@ struct FileGridView: View {
                     dropFilesIntoCurrentFolder(providers)
                 }
                 .contextMenu {
-                    Button("Create Folder") {
-                        viewModel.createNewFolder(named: "Untitled Folder", autoRename: true)
-                    }
-
-                    Button("Create New File") {
-                        viewModel.requestNewFile(in: viewModel.currentPath)
-                    }
-                    .disabled(!FileDropValidation.canWrite(to: viewModel.currentPath))
-
-                    Divider()
-
-                    Button("Open Command Line Here") {
-                        openTerminal(at: viewModel.currentPath)
-                    }
-
-                    Button("Open VS Code Here") {
-                        VSCodeLauncher.open(viewModel.currentPath)
-                    }
-
-                    Divider()
-
-                    Button("Paste") {
-                        operationCoordinator.paste(to: viewModel.currentPath)
-                    }
-                    .disabled(!clipboardManager.hasClipboardContent())
-
-                    Divider()
-
-                    Button("Properties") {
-                        FileInfoPanelController.shared.show(url: viewModel.currentPath)
-                    }
+                    FolderBackgroundContextMenu(
+                        viewModel: viewModel,
+                        clipboardManager: clipboardManager,
+                        settingsManager: settingsManager
+                    )
                 }
                 .overlay(alignment: .topLeading) {
                     SortingToolbar(viewModel: viewModel)
@@ -261,10 +235,6 @@ struct FileGridView: View {
         withAnimation(.easeOut(duration: 0.12)) {
             springLoadedItemID = nil
         }
-    }
-
-    private func openTerminal(at path: URL) {
-        CommandLineLauncher.shared.open(at: path, settings: settingsManager.settings)
     }
 
     private func handleSingleClick(
@@ -539,6 +509,50 @@ struct FileGridItem: View {
     }
 }
 
+// MARK: - Folder Background Context Menu
+
+/// The menu for a right-click on the folder itself rather than on an item:
+/// empty space in the grid or list, and an empty folder.
+struct FolderBackgroundContextMenu: View {
+    @ObservedObject var viewModel: FileExplorerViewModel
+    @ObservedObject var clipboardManager: ClipboardManager
+    @ObservedObject var settingsManager: SettingsManager
+
+    var body: some View {
+        Button("Create Folder") {
+            viewModel.createNewFolder(named: "Untitled Folder", autoRename: true)
+        }
+
+        Button("Create New File") {
+            viewModel.requestNewFile(in: viewModel.currentPath)
+        }
+        .disabled(!FileDropValidation.canWrite(to: viewModel.currentPath))
+
+        Divider()
+
+        Button("Open Command Line Here") {
+            CommandLineLauncher.shared.open(at: viewModel.currentPath, settings: settingsManager.settings)
+        }
+
+        Button("Open VS Code Here") {
+            VSCodeLauncher.open(viewModel.currentPath)
+        }
+
+        Divider()
+
+        Button("Paste") {
+            viewModel.paste()
+        }
+        .disabled(!clipboardManager.hasClipboardContent())
+
+        Divider()
+
+        Button("Properties") {
+            FileInfoPanelController.shared.show(url: viewModel.currentPath)
+        }
+    }
+}
+
 // MARK: - File Context Menu
 
 struct FileContextMenu: View {
@@ -551,8 +565,6 @@ struct FileContextMenu: View {
     @StateObject private var sidebarManager = SidebarManager.shared
     @StateObject private var settingsManager = SettingsManager.shared
     @StateObject private var operationCoordinator = FileOperationCoordinator.shared
-    @State private var showingSearchRenameAlert = false
-    @State private var searchRenameText = ""
 
     private var effectiveItems: [FileSystemItem] { allItems ?? viewModel.items }
     private var effectiveSelectedIDs: Set<UUID> { selectedItemIDs ?? viewModel.selectedItems }
@@ -568,6 +580,16 @@ struct FileContextMenu: View {
 
     private var rotationItems: [FileSystemItem] {
         isItemSelected ? effectiveItems.filter { effectiveSelectedIDs.contains($0.id) } : [item]
+    }
+
+    /// "Unzip" appears only when every affected item is a ZIP archive, so the
+    /// entry never promises something it would skip.
+    private var zipArchives: [URL] {
+        let candidates = isItemSelected ? effectiveItems.filter { effectiveSelectedIDs.contains($0.id) } : [item]
+        let archives = candidates.filter {
+            $0.type == .file && FileOperationService.extractableExtensions.contains($0.path.pathExtension.lowercased())
+        }
+        return archives.count == candidates.count ? archives.map(\.path) : []
     }
 
     private var hasRotatableImage: Bool {
@@ -681,6 +703,11 @@ struct FileContextMenu: View {
         Button("Duplicate") { duplicateItems() }
         Button("Compress") { compressItems() }
 
+        if !zipArchives.isEmpty {
+            Button("Unzip") { operationCoordinator.extract(zipArchives) }
+                .disabled(!FileDropValidation.canWrite(to: item.path.deletingLastPathComponent()))
+        }
+
         if hasRotatableImage {
             Menu("Rotate Image") {
                 Button("Rotate Left (90°)") { rotateImage(degrees: -90) }
@@ -714,21 +741,13 @@ struct FileContextMenu: View {
         Button("Move to Trash", role: .destructive) { moveToTrash() }
 
         Button("Rename…") {
-            if searchViewModel == nil {
-                viewModel.startRenaming(item)
+            if let searchViewModel {
+                searchViewModel.beginRename(item)
             } else {
-                searchRenameText = item.name
-                showingSearchRenameAlert = true
+                viewModel.startRenaming(item)
             }
         }
         .disabled(operationItemCount != 1 || !FileDropValidation.canWrite(to: item.path.deletingLastPathComponent()))
-        .alert("Rename", isPresented: $showingSearchRenameAlert) {
-            TextField("New Name", text: $searchRenameText)
-            Button("Rename") {
-                viewModel.renameItem(item, to: searchRenameText)
-            }
-            Button("Cancel", role: .cancel) {}
-        }
 
         Divider()
 

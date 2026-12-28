@@ -31,6 +31,13 @@ class SearchViewModel: ObservableObject {
     @Published var selectedItems: Set<UUID> = []
     var lastSelectedItem: UUID?
 
+    /// The search result whose new name is being typed. The rename dialog
+    /// belongs to the browser window, not to the context menu: a dialog
+    /// attached to a menu entry vanished together with the closed menu, so
+    /// "Rename…" in search results never opened anything.
+    @Published private(set) var renamingResult: FileSystemItem?
+    @Published var renameText = ""
+
     private var searchTask: Task<Void, Never>?
     private let fileSystemService = FileSystemService.shared
 
@@ -350,6 +357,40 @@ class SearchViewModel: ObservableObject {
     }
 
     // MARK: - File Operations
+
+    func beginRename(_ item: FileSystemItem) {
+        guard FileOperationPolicy.isEnabled,
+              FileDropValidation.canWrite(to: item.path.deletingLastPathComponent()) else { return }
+        renameText = item.name
+        renamingResult = item
+    }
+
+    func cancelRename() {
+        renamingResult = nil
+        renameText = ""
+    }
+
+    /// Renames the file on disk and keeps it in the result list under its new
+    /// name and path, still selected, so the user sees what happened.
+    func commitRename(operations: FileOperationCoordinator? = nil) {
+        guard let item = renamingResult else { return }
+        let newName = renameText
+        cancelRename()
+        guard newName.trimmingCharacters(in: .whitespacesAndNewlines) != item.name else { return }
+
+        (operations ?? .shared).rename(item.path, to: newName) { [weak self] destination in
+            guard let self, let destination else { return }
+            self.replaceResult(item.id, withItemAt: destination)
+        }
+    }
+
+    func replaceResult(_ id: UUID, withItemAt url: URL) {
+        guard let index = searchResults.firstIndex(where: { $0.id == id }),
+              let renamed = try? FileSystemItem(from: url) else { return }
+        searchResults[index] = renamed.preservingIdentity(id)
+        selectedItems = [id]
+        lastSelectedItem = id
+    }
 
     func deleteSelectedItems() {
         let itemsToDelete = searchResults.filter { selectedItems.contains($0.id) }

@@ -310,6 +310,15 @@ struct NavigationBar: View {
                     Task { @MainActor in
                         try? await Task.sleep(nanoseconds: 50_000_000) // 50ms delay
                         isSearchFieldFocused = true
+                        // A field selects its whole text when it gains focus.
+                        // When the search was started by typing in the folder,
+                        // the next key would replace what was already typed;
+                        // the cursor belongs behind it instead.
+                        DispatchQueue.main.async {
+                            guard let editor = NSApp.keyWindow?.firstResponder as? NSTextView,
+                                  editor.string == searchViewModel.searchQuery else { return }
+                            editor.setSelectedRange(NSRange(location: (editor.string as NSString).length, length: 0))
+                        }
                     }
                 }
             }

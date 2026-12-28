@@ -263,14 +263,14 @@ struct FolderBrowserView: View {
                 if operationCoordinator.isProgressPresentationMinimized {
                     MinimizedFileOperationProgressView(
                         progress: operationCoordinator.progress,
-                        isRotation: operationCoordinator.activeOperationKind == .rotate,
+                        kind: operationCoordinator.activeOperationKind,
                         onRestore: { operationCoordinator.restoreProgressPresentation() }
                     )
                     .padding(20)
                 } else {
                     FileOperationProgressView(
                         progress: operationCoordinator.progress,
-                        isRotation: operationCoordinator.activeOperationKind == .rotate,
+                        kind: operationCoordinator.activeOperationKind,
                         samples: operationCoordinator.transferProgressSamples,
                         isCancellationRequested: operationCoordinator.isCancellationRequested,
                         onCancel: { operationCoordinator.cancel() },
@@ -315,6 +315,19 @@ struct FolderBrowserView: View {
                 .disabled(!viewModel.canCreateNewFile)
         } message: {
             Text("Enter the full filename, including its extension (for example, notes.md).")
+        }
+        .alert(
+            "Rename",
+            isPresented: Binding(
+                get: { searchViewModel.renamingResult != nil },
+                set: { if !$0 { searchViewModel.cancelRename() } }
+            )
+        ) {
+            TextField("New Name", text: $searchViewModel.renameText)
+            Button("Cancel", role: .cancel) { searchViewModel.cancelRename() }
+            Button("Rename") { searchViewModel.commitRename() }
+        } message: {
+            Text("Enter a new name for “\(searchViewModel.renamingResult?.name ?? "")”.")
         }
         // The main browser uses the transparent titlebar as usable chrome:
         // navigation is flush with the window top while the native traffic
@@ -524,6 +537,16 @@ struct FolderBrowserView: View {
                         actionTitle: "Refresh",
                         action: { viewModel.refresh() }
                     )
+                    // The whole empty area answers a right-click, not just
+                    // the card in its middle.
+                    .contentShape(Rectangle())
+                    .contextMenu {
+                        FolderBackgroundContextMenu(
+                            viewModel: viewModel,
+                            clipboardManager: clipboardManager,
+                            settingsManager: settingsManager
+                        )
+                    }
                 } else {
                     directoryContents
                 }
@@ -650,6 +673,19 @@ struct FolderBrowserView: View {
             return true
         }
 
+        // The Properties panel follows the arrow keys like Finder's inspector:
+        // the selection moves in the browser and the panel shows the newly
+        // selected item. Every other key stays with the panel, so Delete or
+        // Return there never acts on the files behind it.
+        if FileInfoPanelController.shared.owns(window: event.window) {
+            guard (123...126).contains(event.keyCode),
+                  event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty,
+                  settingsManager.settings.keyboardShortcuts.arrowKeysEnabled else { return false }
+            moveSelection(forArrowKeyCode: event.keyCode)
+            showSelectionInInfoPanel()
+            return true
+        }
+
         guard event.window === (NSApp.delegate as? AppDelegate)?.mainWindowController?.window else { return false }
 
         // Don't intercept events when a text field is being edited (except for Cmd shortcuts)
@@ -766,19 +802,8 @@ struct FolderBrowserView: View {
                 viewModel.navigateToParent()
                 return true
             } else if shortcuts.arrowKeysEnabled && !isControlPressed && !isCommandPressed && !isOptionPressed {
-                if searchViewModel.isSearchActive && !searchViewModel.searchResults.isEmpty {
-                    if viewModel.viewMode.mode == .iconGrid {
-                        searchViewModel.selectItemAbove(columnsPerRow: calculateGridColumns())
-                    } else {
-                        searchViewModel.selectPreviousItem()
-                    }
-                } else {
-                    if viewModel.viewMode.mode == .iconGrid {
-                        viewModel.selectItemAbove(columnsPerRow: calculateGridColumns())
-                    } else {
-                        viewModel.selectPreviousItem()
-                    }
-                }
+                moveSelection(forArrowKeyCode: event.keyCode)
+                showSelectionInInfoPanel()
                 return true
             }
             return false
@@ -788,19 +813,8 @@ struct FolderBrowserView: View {
                 navigateIntoSelectedFolder()
                 return true
             } else if shortcuts.arrowKeysEnabled && !isControlPressed && !isCommandPressed && !isOptionPressed {
-                if searchViewModel.isSearchActive && !searchViewModel.searchResults.isEmpty {
-                    if viewModel.viewMode.mode == .iconGrid {
-                        searchViewModel.selectItemBelow(columnsPerRow: calculateGridColumns())
-                    } else {
-                        searchViewModel.selectNextItem()
-                    }
-                } else {
-                    if viewModel.viewMode.mode == .iconGrid {
-                        viewModel.selectItemBelow(columnsPerRow: calculateGridColumns())
-                    } else {
-                        viewModel.selectNextItem()
-                    }
-                }
+                moveSelection(forArrowKeyCode: event.keyCode)
+                showSelectionInInfoPanel()
                 return true
             }
             return false
@@ -810,11 +824,8 @@ struct FolderBrowserView: View {
                 viewModel.navigateToParent()
                 return true
             } else if shortcuts.arrowKeysEnabled && !isControlPressed && !isCommandPressed && !isOptionPressed {
-                if searchViewModel.isSearchActive && !searchViewModel.searchResults.isEmpty {
-                    searchViewModel.selectPreviousItem()
-                } else {
-                    viewModel.selectPreviousItem()
-                }
+                moveSelection(forArrowKeyCode: event.keyCode)
+                showSelectionInInfoPanel()
                 return true
             }
             return false
@@ -824,11 +835,8 @@ struct FolderBrowserView: View {
                 navigateIntoSelectedFolder()
                 return true
             } else if shortcuts.arrowKeysEnabled && !isControlPressed && !isCommandPressed && !isOptionPressed {
-                if searchViewModel.isSearchActive && !searchViewModel.searchResults.isEmpty {
-                    searchViewModel.selectNextItem()
-                } else {
-                    viewModel.selectNextItem()
-                }
+                moveSelection(forArrowKeyCode: event.keyCode)
+                showSelectionInInfoPanel()
                 return true
             }
             return false
@@ -858,19 +866,89 @@ struct FolderBrowserView: View {
             return true
 
         default:
-            return false
+            return startTypeToSearch(with: event)
         }
     }
 
-    private func showGetInfo() {
+    /// Typing a name in a folder starts a search for it.
+    ///
+    /// Only plain characters count, with or without Shift. Space stays Quick
+    /// Look, and Command, Control or Option combinations stay shortcuts.
+    /// Characters typed before the search field has focus are appended, so
+    /// fast typing loses nothing.
+    private func startTypeToSearch(with event: NSEvent) -> Bool {
+        guard settingsManager.settings.keyboardShortcuts.searchEnabled,
+              viewModel.tagFilterMode == nil,
+              viewModel.renamingItem == nil,
+              event.modifierFlags.intersection([.command, .control, .option]).isEmpty,
+              let typed = event.characters,
+              Self.isTypeToSearchText(typed) else { return false }
+
+        if searchViewModel.isSearchActive {
+            searchViewModel.searchQuery += typed
+        } else {
+            searchViewModel.activateSearch()
+            searchViewModel.searchQuery = typed
+        }
+        // The search field may not exist yet, so its own change handler can
+        // miss this first character. Start the search here.
+        searchViewModel.search(in: viewModel.currentPath)
+        return true
+    }
+
+    nonisolated static func isTypeToSearchText(_ text: String) -> Bool {
+        guard !text.isEmpty else { return false }
+        return text.unicodeScalars.allSatisfy { scalar in
+            // Arrow, function and other special keys arrive as characters
+            // in the private range U+F700–U+F8FF.
+            !CharacterSet.controlCharacters.contains(scalar)
+                && !CharacterSet.whitespacesAndNewlines.contains(scalar)
+                && !(0xF700...0xF8FF).contains(scalar.value)
+        }
+    }
+
+    /// Plain arrow keys move the selection; in the grid, up and down move by
+    /// one row. Search results take precedence over the folder while shown.
+    private func moveSelection(forArrowKeyCode keyCode: UInt16) {
+        let columns = calculateGridColumns()
+        let isGrid = viewModel.viewMode.mode == .iconGrid
+        if searchViewModel.isSearchActive && !searchViewModel.searchResults.isEmpty {
+            switch keyCode {
+            case 126: isGrid ? searchViewModel.selectItemAbove(columnsPerRow: columns) : searchViewModel.selectPreviousItem()
+            case 125: isGrid ? searchViewModel.selectItemBelow(columnsPerRow: columns) : searchViewModel.selectNextItem()
+            case 123: searchViewModel.selectPreviousItem()
+            case 124: searchViewModel.selectNextItem()
+            default: break
+            }
+        } else {
+            switch keyCode {
+            case 126: isGrid ? viewModel.selectItemAbove(columnsPerRow: columns) : viewModel.selectPreviousItem()
+            case 125: isGrid ? viewModel.selectItemBelow(columnsPerRow: columns) : viewModel.selectNextItem()
+            case 123: viewModel.selectPreviousItem()
+            case 124: viewModel.selectNextItem()
+            default: break
+            }
+        }
+    }
+
+    /// An open Properties panel always describes the selected item.
+    private func showSelectionInInfoPanel() {
+        guard FileInfoPanelController.shared.isVisible, let item = singleSelectedItem() else { return }
+        FileInfoPanelController.shared.update(item: item)
+    }
+
+    private func singleSelectedItem() -> FileSystemItem? {
         let selection: [FileSystemItem]
         if searchViewModel.isSearchActive {
             selection = searchViewModel.searchResults.filter { searchViewModel.selectedItems.contains($0.id) }
         } else {
             selection = viewModel.items.filter { viewModel.selectedItems.contains($0.id) }
         }
+        return selection.count == 1 ? selection.first : nil
+    }
 
-        guard selection.count == 1, let item = selection.first else { return }
+    private func showGetInfo() {
+        guard let item = singleSelectedItem() else { return }
         FileInfoPanelController.shared.show(item: item)
     }
 

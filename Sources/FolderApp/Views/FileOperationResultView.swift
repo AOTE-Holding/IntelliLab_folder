@@ -1,8 +1,22 @@
 import SwiftUI
 
+/// Title of the floating progress window for the running operation.
+func fileOperationProgressTitle(for kind: FileOperationKind?) -> String {
+    switch kind {
+    case .rotate: return "Rotating Images"
+    case .compress: return "Compressing"
+    case .extract: return "Unzipping"
+    default: return "Transferring Files"
+    }
+}
+
+private func byteText(_ bytes: Int64) -> String {
+    ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+}
+
 struct FileOperationProgressView: View {
     let progress: FileOperationProgress?
-    let isRotation: Bool
+    let kind: FileOperationKind?
     let samples: [FileOperationCoordinator.TransferProgressSample]
     let isCancellationRequested: Bool
     let onCancel: () -> Void
@@ -13,6 +27,8 @@ struct FileOperationProgressView: View {
     @State private var showsDetails = false
     @GestureState private var liveDragTranslation = CGSize.zero
 
+    private var isRotation: Bool { kind == .rotate }
+
     var body: some View {
         TimelineView(.periodic(from: .now, by: 1)) { timeline in
             let elapsed = max(0, timeline.date.timeIntervalSince(startedAt))
@@ -20,9 +36,13 @@ struct FileOperationProgressView: View {
                 HStack(alignment: .center, spacing: 10) {
                     TransferWindowControls(onMinimize: onMinimize)
                     VStack(alignment: .leading, spacing: 3) {
-                        Text(isCancellationRequested ? "Cancelling File Operation…" : (isRotation ? "Rotating Images" : "Transferring Files"))
+                        Text(isCancellationRequested ? "Cancelling File Operation…" : fileOperationProgressTitle(for: kind))
                             .font(.headline.weight(.semibold))
-                        if let progress {
+                        if let progress, progress.measuresBytes {
+                            Text("\(byteText(progress.completedBytes)) of \(byteText(progress.totalBytes))")
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(.secondary)
+                        } else if let progress {
                             Text("\(progress.completed) of \(progress.total) items completed")
                                 .font(.subheadline.weight(.medium))
                                 .foregroundStyle(.secondary)
@@ -110,7 +130,11 @@ struct FileOperationProgressView: View {
                     .buttonStyle(.plain)
 
                     if showsDetails {
-                        TransferRateGraph(samples: samples, referenceDate: timeline.date)
+                        TransferRateGraph(
+                            samples: samples,
+                            referenceDate: timeline.date,
+                            measuresBytes: progress?.measuresBytes ?? false
+                        )
                             .frame(height: 112)
                             .transition(.opacity.combined(with: .move(edge: .top)))
                     }
@@ -153,8 +177,9 @@ struct FileOperationProgressView: View {
     }
 
     private func transferRate(for progress: FileOperationProgress, elapsed: TimeInterval) -> String? {
-        guard elapsed >= 1, progress.completed > 0 else { return nil }
-        let rate = Double(progress.completed) / elapsed
+        guard elapsed >= 1, progress.completedUnits > 0 else { return nil }
+        let rate = progress.completedUnits / elapsed
+        if progress.measuresBytes { return "\(byteText(Int64(rate)))/s" }
         return String(format: "%.1f items per second", rate)
     }
 
@@ -238,7 +263,7 @@ private struct TransferWindowControls: View {
 /// überdecken. Ein Klick stellt das vollständige Transferfenster wieder her.
 struct MinimizedFileOperationProgressView: View {
     let progress: FileOperationProgress?
-    let isRotation: Bool
+    let kind: FileOperationKind?
     let onRestore: () -> Void
 
     var body: some View {
@@ -247,7 +272,7 @@ struct MinimizedFileOperationProgressView: View {
                 Image(systemName: "arrow.down.circle.fill")
                     .foregroundStyle(Color.folderAccent)
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(isRotation ? "Rotating Images" : "Transferring Files")
+                    Text(fileOperationProgressTitle(for: kind))
                         .font(.caption.weight(.semibold))
                     if let progress {
                         ProgressView(value: progress.fractionCompleted)
@@ -270,13 +295,14 @@ struct MinimizedFileOperationProgressView: View {
             .overlay(Capsule().stroke(Color.folderStroke.opacity(0.62), lineWidth: 1))
         }
         .buttonStyle(.plain)
-        .help(isRotation ? "Show rotation progress" : "Show transfer details")
+        .help(kind == .rotate ? "Show rotation progress" : "Show transfer details")
     }
 }
 
 private struct TransferRateGraph: View {
     let samples: [FileOperationCoordinator.TransferProgressSample]
     let referenceDate: Date
+    let measuresBytes: Bool
     private let visibleDuration: TimeInterval = 10
 
     private var visibleSamples: [FileOperationCoordinator.TransferProgressSample] {
@@ -285,11 +311,11 @@ private struct TransferRateGraph: View {
 
     private var averageRate: Double {
         guard !visibleSamples.isEmpty else { return 0 }
-        return visibleSamples.map(\.itemsPerSecond).reduce(0, +) / Double(visibleSamples.count)
+        return visibleSamples.map(\.unitsPerSecond).reduce(0, +) / Double(visibleSamples.count)
     }
 
     private var maximumDeviation: Double {
-        let observed = visibleSamples.map { abs($0.itemsPerSecond - averageRate) }.max() ?? 0
+        let observed = visibleSamples.map { abs($0.unitsPerSecond - averageRate) }.max() ?? 0
         // Die alte Reserve von 50 % der Durchschnittsrate hat normale
         // Änderungen fast auf die Mittellinie zusammengedrückt. Eine kleine
         // feste Reserve filtert Messrauschen; echte Schwankungen bestimmen die
@@ -303,7 +329,9 @@ private struct TransferRateGraph: View {
                 Text("Transfer rate")
                     .font(.caption.weight(.medium))
                 Spacer()
-                Text(String(format: "Last 10s · Avg %.1f items/s", averageRate))
+                Text(measuresBytes
+                     ? "Last 10s · Avg \(byteText(Int64(averageRate)))/s"
+                     : String(format: "Last 10s · Avg %.1f items/s", averageRate))
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
             }
@@ -342,7 +370,7 @@ private struct TransferRateGraph: View {
                         for (index, sample) in visibleSamples.enumerated() {
                             let elapsed = min(max(sample.timestamp.timeIntervalSince(start), 0), visibleDuration)
                             let x = width * CGFloat(elapsed / visibleDuration)
-                            let normalizedDeviation = (sample.itemsPerSecond - averageRate) / maximumDeviation
+                            let normalizedDeviation = (sample.unitsPerSecond - averageRate) / maximumDeviation
                             let y = height / 2 - height * 0.40 * CGFloat(normalizedDeviation)
                             if index == 0 {
                                 path.move(to: CGPoint(x: x, y: y))

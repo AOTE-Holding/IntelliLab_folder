@@ -71,7 +71,13 @@ final class BrowserEditCommands {
         case .cut:
             clipboard.cut(items: selectedFiles(browser: browser, search: search))
         case .paste:
-            operations.paste(to: browser.currentPath)
+            // A pasted image opens its name for editing in the folder view,
+            // which search results and the tag view would cover.
+            if clipboard.hasImage() {
+                if browser.tagFilterMode != nil { browser.exitTagFilterMode() }
+                if search.isSearchActive { search.deactivateSearch() }
+            }
+            browser.paste(clipboard: clipboard, operations: operations)
         case .selectAll:
             if browser.tagFilterMode != nil {
                 browser.selectedItems = Set(browser.tagFilteredItems.map(\.id))

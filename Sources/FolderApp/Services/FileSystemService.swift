@@ -97,6 +97,35 @@ final class FileSystemService: @unchecked Sendable {
 
     // MARK: - Folder Size Calculation
 
+    /// Everything inside a folder, counted the way Finder's Get Info does:
+    /// hidden files and package contents included, symbolic links counted
+    /// but not followed. Unreadable entries are skipped rather than failing
+    /// the whole measurement. Cancelling the calling task stops the walk.
+    static func measureFolder(at url: URL) throws -> FolderSizeSummary {
+        let keys: [URLResourceKey] = [.isRegularFileKey, .fileSizeKey, .totalFileAllocatedSizeKey]
+        guard let enumerator = FileManager.default.enumerator(
+            at: url,
+            includingPropertiesForKeys: keys,
+            options: [],
+            errorHandler: { _, _ in true }
+        ) else {
+            throw CocoaError(.fileReadUnknown)
+        }
+
+        var logicalBytes: Int64 = 0
+        var allocatedBytes: Int64 = 0
+        var itemCount = 0
+        for case let itemURL as URL in enumerator {
+            if Task.isCancelled { throw CancellationError() }
+            itemCount += 1
+            guard let values = try? itemURL.resourceValues(forKeys: Set(keys)),
+                  values.isRegularFile == true else { continue }
+            logicalBytes += Int64(values.fileSize ?? 0)
+            allocatedBytes += Int64(values.totalFileAllocatedSize ?? 0)
+        }
+        return FolderSizeSummary(logicalBytes: logicalBytes, allocatedBytes: allocatedBytes, itemCount: itemCount)
+    }
+
     /// Calculate total size of a folder recursively
     func calculateFolderSize(at url: URL) async throws -> Int64 {
         try await Task.detached(priority: .utility) { [self] in
@@ -133,4 +162,10 @@ final class FileSystemService: @unchecked Sendable {
         return totalSize
     }
 
+}
+
+struct FolderSizeSummary: Sendable, Equatable {
+    let logicalBytes: Int64
+    let allocatedBytes: Int64
+    let itemCount: Int
 }

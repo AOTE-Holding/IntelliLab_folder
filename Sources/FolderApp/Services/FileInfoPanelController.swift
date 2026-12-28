@@ -21,6 +21,17 @@ final class FileInfoPanelController {
         window != nil && window === panel
     }
 
+    var isVisible: Bool {
+        panel?.isVisible == true
+    }
+
+    /// Shows another item in the open panel without taking the keyboard
+    /// focus, so arrow keys keep moving through the folder.
+    func update(item: FileSystemItem) {
+        guard let panel, panel.isVisible else { return }
+        panel.contentView = NSHostingView(rootView: FileInfoView(item: item))
+    }
+
     @discardableResult
     func closeIfVisible() -> Bool {
         guard let panel, panel.isVisible else { return false }
@@ -101,8 +112,12 @@ private struct FileInfoView: View {
                 VStack(alignment: .leading, spacing: 18) {
                     InfoSection("General") {
                         InfoRow(label: "Kind", value: snapshot.kind)
-                        InfoRow(label: "Size", value: snapshot.size)
-                        InfoRow(label: "Size on disk", value: snapshot.allocatedSize)
+                        if item.type == .folder {
+                            FolderSizeRows(folder: item.path)
+                        } else {
+                            InfoRow(label: "Size", value: snapshot.size)
+                            InfoRow(label: "Size on disk", value: snapshot.allocatedSize)
+                        }
                         InfoRow(label: "Where", value: snapshot.location, multiline: true)
                         InfoRow(label: "Created", value: snapshot.created)
                         InfoRow(label: "Modified", value: snapshot.modified)
@@ -157,6 +172,62 @@ private struct FileInfoView: View {
         .background(Color.folderBase)
         // Kein festes Dunkel: das Infofenster folgt dem eingestellten
         // Erscheinungsbild wie jedes andere Fenster auch.
+    }
+}
+
+/// A folder's size is the sum of everything inside it. Measuring a large
+/// folder takes a while, so the rows show "Calculating…" until the total is
+/// ready. Moving to another item or closing the panel stops the measurement.
+private struct FolderSizeRows: View {
+    let folder: URL
+    @State private var summary: FolderSizeSummary?
+    @State private var failed = false
+
+    var body: some View {
+        VStack(spacing: 0) {
+            InfoRow(label: "Size", value: sizeText)
+            InfoRow(label: "Size on disk", value: allocatedText)
+            InfoRow(label: "Contains", value: countText)
+        }
+        .task(id: folder) {
+            summary = nil
+            failed = false
+            let access = PermissionCenter.shared.beginAccess(to: folder)
+            defer { access?.stop() }
+            let readable = access?.url ?? folder
+            // A detached task is not cancelled with this view on its own.
+            let measurement = Task.detached(priority: .utility) {
+                try FileSystemService.measureFolder(at: readable)
+            }
+            do {
+                let measured = try await withTaskCancellationHandler {
+                    try await measurement.value
+                } onCancel: {
+                    measurement.cancel()
+                }
+                guard !Task.isCancelled else { return }
+                summary = measured
+            } catch {
+                if !Task.isCancelled { failed = true }
+            }
+        }
+    }
+
+    private var sizeText: String {
+        guard let summary else { return failed ? "—" : "Calculating…" }
+        let bytes = NumberFormatter.localizedString(from: NSNumber(value: summary.logicalBytes), number: .decimal)
+        return "\(ByteCountFormatter.string(fromByteCount: summary.logicalBytes, countStyle: .file)) (\(bytes) bytes)"
+    }
+
+    private var allocatedText: String {
+        guard let summary else { return failed ? "—" : "Calculating…" }
+        return ByteCountFormatter.string(fromByteCount: summary.allocatedBytes, countStyle: .file)
+    }
+
+    private var countText: String {
+        guard let summary else { return failed ? "—" : "Calculating…" }
+        let count = NumberFormatter.localizedString(from: NSNumber(value: summary.itemCount), number: .decimal)
+        return "\(count) \(summary.itemCount == 1 ? "item" : "items")"
     }
 }
 
@@ -274,17 +345,10 @@ private struct FileInfoSnapshot {
         }
     }
 
+    /// Folders are measured separately by `FolderSizeRows`.
     private static func size(for item: FileSystemItem) -> String {
-        guard item.type == .folder else {
-            return ByteCountFormatter.string(fromByteCount: item.size, countStyle: .file)
-        }
-
-        let childCount = (try? FileManager.default.contentsOfDirectory(
-            at: item.path,
-            includingPropertiesForKeys: nil,
-            options: [.skipsHiddenFiles]
-        ).count) ?? 0
-        return "\(childCount) \(childCount == 1 ? "item" : "items")"
+        guard item.type != .folder else { return "—" }
+        return ByteCountFormatter.string(fromByteCount: item.size, countStyle: .file)
     }
 
     private static let dateFormatter: DateFormatter = {
