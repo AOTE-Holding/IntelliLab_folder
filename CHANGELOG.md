@@ -11,7 +11,7 @@ Die Einträge für 1.1.2 bis 1.2.7 wurden nachträglich aus Git-Tags, Commits un
 - Die Sortierung wird pro Ordner gespeichert.
 - Ein Bild aus der Zwischenablage kann als Datei eingefügt werden; danach öffnet sich das Umbenennen.
 - Die Eigenschaften zeigen die Ordnergröße und wechseln mit den Pfeiltasten zum nächsten Element.
-- Der Fortschritt beim Komprimieren richtet sich nach der Datenmenge und zeigt Titel, Restzeit und Übertragungsrate realistisch an.
+- Der Fortschritt beim Komprimieren und Entpacken richtet sich nach der Datenmenge und zeigt Titel, Restzeit und Übertragungsrate realistisch an.
 - Quick Look zeigt Dateien und Ordner in einheitlicher Größe, Bilder in ihrer Originalgröße.
 - Beim Bearbeiten des Pfads steht die Einfügemarke am Ende.
 

@@ -498,7 +498,14 @@ actor FileOperationService {
         progress: ProgressHandler? = nil
     ) async -> FileOperationReport {
         var results: [FileOperationItemResult] = []
-        await progress?(FileOperationProgress(completed: 0, total: archives.count, currentItem: archives.first))
+        // One archive usually holds everything, so counting archives would
+        // leave the bar at 0% until the end. Count unpacked bytes instead.
+        let archiveBytes = archives.map(Self.unpackedByteCount(of:))
+        let totalBytes = archiveBytes.reduce(0, +)
+        var doneBytes: Int64 = 0
+        await progress?(FileOperationProgress(
+            completed: 0, total: archives.count, currentItem: archives.first, totalBytes: totalBytes
+        ))
 
         for (index, archive) in archives.enumerated() {
             if Task.isCancelled {
@@ -507,8 +514,20 @@ actor FileOperationService {
                 })
                 break
             }
+            let report = FileOperationProgress(
+                completed: index,
+                total: archives.count,
+                currentItem: archive,
+                completedBytes: doneBytes,
+                totalBytes: totalBytes
+            )
             do {
-                let destination = try await extractArchive(archive)
+                let destination = try await extractArchive(
+                    archive,
+                    expectedBytes: archiveBytes[index],
+                    after: report,
+                    progress: progress
+                )
                 results.append(result(source: archive, destination: destination, outcome: .succeeded))
             } catch {
                 let cancelled = error is CancellationError || Task.isCancelled
@@ -518,16 +537,84 @@ actor FileOperationService {
                     message: cancelled ? "Operation cancelled." : error.localizedDescription
                 ))
             }
+            doneBytes += archiveBytes[index]
             await progress?(FileOperationProgress(
                 completed: results.count,
                 total: archives.count,
-                currentItem: archives.indices.contains(index + 1) ? archives[index + 1] : nil
+                currentItem: archives.indices.contains(index + 1) ? archives[index + 1] : nil,
+                completedBytes: doneBytes,
+                totalBytes: totalBytes
             ))
         }
         return FileOperationReport(kind: .extract, results: results)
     }
 
-    private func extractArchive(_ archive: URL) async throws -> URL {
+    /// The size of all files in an archive once unpacked, read from its
+    /// table of contents. macOS metadata in `__MACOSX` is not unpacked as
+    /// files, so it does not count. 0 when the archive cannot be read; the
+    /// progress then falls back to counting archives.
+    nonisolated static func unpackedByteCount(of archive: URL) -> Int64 {
+        let zip: Archive
+        do { zip = try Archive(url: archive, accessMode: .read) } catch { return 0 }
+        var bytes: Int64 = 0
+        for entry in zip where entry.type == .file && !entry.path.hasPrefix("__MACOSX/") {
+            bytes += Int64(clamping: entry.uncompressedSize)
+        }
+        return bytes
+    }
+
+    /// Bytes already written into `folder`. Counts files that are still
+    /// being written with their current length.
+    nonisolated static func writtenByteCount(in folder: URL) -> Int64 {
+        let keys: [URLResourceKey] = [.isRegularFileKey, .fileSizeKey]
+        guard let enumerator = FileManager.default.enumerator(at: folder, includingPropertiesForKeys: keys) else {
+            return 0
+        }
+        var bytes: Int64 = 0
+        for case let url as URL in enumerator {
+            guard let values = try? url.resourceValues(forKeys: Set(keys)), values.isRegularFile == true else { continue }
+            bytes += Int64(values.fileSize ?? 0)
+        }
+        return bytes
+    }
+
+    /// Reports how much of the archive is unpacked while `ditto` runs, by
+    /// measuring the hidden folder it writes into. Measuring a folder with
+    /// many files takes time, so the pause between measurements grows with
+    /// it and the measuring never competes with the unpacking.
+    nonisolated private static func reportUnpackedBytes(
+        in staging: URL,
+        expectedBytes: Int64,
+        after report: FileOperationProgress,
+        progress: ProgressHandler?
+    ) -> Task<Void, Never>? {
+        guard let progress, expectedBytes > 0 else { return nil }
+        return Task.detached {
+            var pause = Duration.milliseconds(500)
+            while !Task.isCancelled {
+                try? await Task.sleep(for: pause)
+                guard !Task.isCancelled else { return }
+                let started = ContinuousClock.now
+                let written = min(expectedBytes, writtenByteCount(in: staging))
+                pause = max(.milliseconds(500), (ContinuousClock.now - started) * 4)
+                guard !Task.isCancelled else { return }
+                await progress(FileOperationProgress(
+                    completed: report.completed,
+                    total: report.total,
+                    currentItem: report.currentItem,
+                    completedBytes: report.completedBytes + written,
+                    totalBytes: report.totalBytes
+                ))
+            }
+        }
+    }
+
+    private func extractArchive(
+        _ archive: URL,
+        expectedBytes: Int64,
+        after report: FileOperationProgress,
+        progress: ProgressHandler?
+    ) async throws -> URL {
         let ext = archive.pathExtension.lowercased()
         guard Self.extractableExtensions.contains(ext) else {
             throw FileOperationError.unsupportedArchive(ext.isEmpty ? "unknown" : ext)
@@ -540,7 +627,18 @@ actor FileOperationService {
         // this removal does nothing.
         defer { try? fileManager.removeItem(at: staging) }
 
-        try await DittoProcess.run(["-x", "-k", "--sequesterRsrc", archive.path, staging.path])
+        let reporter = Self.reportUnpackedBytes(
+            in: staging, expectedBytes: expectedBytes, after: report, progress: progress
+        )
+        do {
+            try await DittoProcess.run(["-x", "-k", "--sequesterRsrc", archive.path, staging.path])
+        } catch {
+            reporter?.cancel()
+            await reporter?.value
+            throw error
+        }
+        reporter?.cancel()
+        await reporter?.value
         try Task.checkCancellation()
 
         let topLevel = try fileManager.contentsOfDirectory(at: staging, includingPropertiesForKeys: nil)
